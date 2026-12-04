@@ -25,6 +25,8 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+> **Fork addition:** this fork adds a `--kv turbo3` KV cache format (rotated 3-bit Lloyd-Max) for VRAM-constrained GPUs — see [TURBO3.md](TURBO3.md) for details, measurements and build notes.
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
