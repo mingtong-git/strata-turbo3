@@ -2101,6 +2101,10 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                 s = wmma_f16(qh[kk], b, s);
                 if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
             }
+            // the WMMA needs the whole wave: pin s here, so a store guard that only one half of the wave passes
+            // (G <= 8: rows 8..15 are all padding) cannot pull the WMMAs into that branch
+#pragma unroll
+            for (int i = 0; i < 8; ++i) asm volatile("" : "+v"(s[i]));
 #pragma unroll
             for (int i = 0; i < 8; ++i) if (!TR || PA_ROW(i, half) < G) S.part[warp][PA_ROW(i, half)][nt * 16 + col] = s[i] * cd.ksc[nt];
         }
@@ -2518,7 +2522,6 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #endif
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
-    if (pools.k_t3 != nullptr) return false;   // TURBO3: no tensor prompt kernel; the decode kernels serve the prompt
     cudaStream_t st = (cudaStream_t) stream;
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)
         static const bool q4_off = [] {

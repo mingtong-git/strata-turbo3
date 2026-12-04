@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
-FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
+FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
 _INKLING_AUX = re.compile(r"^(?:mmproj|dspark|imatrix|mtp[-_]).*\.gguf$", re.I)
 UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported", "cannot be used")
 
@@ -116,6 +117,12 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
         stratas = [p for p in sorted(target.glob("*.strata"))
                    if p.is_file() and "vision" not in p.name.lower() and "engram" not in p.name.lower()]
         return stratas[:1] if len(stratas) == 1 else []
+    if family == "ling-3.2-air":                             # Ling-3.2-Air: the one .strata (the Vision shard is not a model)
+        target = Path(folder)
+        if target.is_file() and target.suffix.lower() == ".strata":
+            return [target]
+        stratas = [p for p in sorted(target.glob("*.strata")) if p.is_file() and "vision" not in p.name.lower()]
+        return stratas[:1] if len(stratas) == 1 else []
     if family == "hy4-flash":
         target = Path(folder)
         if target.is_file() and target.suffix.lower() == ".strata":
@@ -130,7 +137,7 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
 
 def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path, context: int, kv: str | None, model_name: str, family_def: dict,
          log: Path, backend: str | None, vram_gb: float = 0.0, notes: list | None = None, pack_name: str | None = None,
-         drafting: str | None = None) -> tuple[dict | None, list[str]]:
+         drafting: str | None = None, platform: str | None = None, ram_gb: float = 0.0, pin_half: bool | None = None) -> tuple[dict | None, list[str]]:
     """(config, problems): the config to write, or None with plain-words problems (what is missing). `pack_name`: the pack folder under
     packs/ (default the model's name in lower case; Gyro's is its tag, gyro-gyro-s)."""
     problems: list[str] = []
@@ -141,8 +148,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if not shards:
             target_dir = Path(model_dir)
             if target_dir.is_dir() and model in inkling_family.inkling_fit.BUILDS:
-                cand = target_dir / inkling_family.build_file(model)
-                if cand.is_file():
+                cand = inkling_family.model_file_in(target_dir, model)          # the current name, else 0.2.22's (SQ-20)
+                if cand is not None:
                     shards = [cand]
         if not shards:
             return None, [f"the Inkling-2-Mini .strata, .gguf or safetensors files are not in {model_dir}"]
@@ -162,9 +169,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             notes.append(f"Inkling-2-Mini on {backend} does not support --kv {kv}; using --kv {eff_kv} instead.")
         if eff_kv:
             args += ["--kv", eff_kv]
-        vision = next((c for c in (folder / inkling_family.VISION_FILE,
-                                   Path(data_dir) / "models" / inkling_family.FAMILY / inkling_family.VISION_FILE)
-                       if c.is_file()), None)
+        vision = inkling_family.vision_in(folder, Path(data_dir) / "models" / inkling_family.FAMILY)      # the 0.2.23 file, else 0.2.22's
         if vision is not None:
             args += ["--vision", str(vision)]
         elif notes is not None:                              # 0221 APPTUI: the mmproj*.gguf beside an Unsloth GGUF is llama.cpp's projector; strata-inkling reads its own Vision.strata only
@@ -173,15 +178,14 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
                           else "No picture reader was found beside the model. ")
                          + f"Images will not work until {inkling_family.VISION_FILE} (0.64 GB) is in {folder} or in "
                            f"{Path(data_dir) / 'models' / inkling_family.FAMILY}; `strata launch --vision on` downloads it.")
-        dspark = next((p for p in sorted(folder.glob("dspark*.gguf")) if p.is_file()), None) if is_gguf else None
-        if dspark is None and is_st and (folder / "mtp.safetensors").is_file():
-            dspark = folder / "mtp.safetensors"
+        # DFlash 2 is the only drafter (0.2.23): it needs dflash2.safetensors beside the model, and without it the model runs with no drafter. No DSpark file is passed.
+        sidecar = inkling_family.dflash2_sidecar((native / "model") if is_st else native)
         draft_off = str(drafting or "").strip().lower() == "off"
-        if dspark is not None and not draft_off:
-            args += ["--dspark", str(dspark)]
+        if sidecar is None and not draft_off and notes is not None:
+            notes.append(f"No {inkling_family.DFLASH2_FILE} beside the model: it runs without a drafter. `strata launch` downloads it for a model Strata installed; for your own files put it next to the model.")
         asked = str(drafting or "").strip().lower()
-        mode = "off" if (draft_off or (is_gguf and dspark is None)) else (
-            "auto" if asked == "auto" else inkling_family.DEFAULT_DRAFTER if asked in ("dspark", "on") else inkling_family.default_drafting(backend))
+        mode = "off" if (draft_off or sidecar is None) else (
+            "auto" if asked == "auto" else inkling_family.DEFAULT_DRAFTER if asked in ("dflash2", "dspark", "on") else inkling_family.default_drafting(backend))
         if mode == "off":
             args += ["--draft", "off"]
         cfg = {"exe": f"component:{inkling_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
@@ -234,6 +238,38 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if backend:
             cfg["backend"] = backend
         return cfg, []
+    if family == "ling-3.2-air":
+        from strata_control import ling32_family, ling32_fit
+        shards = model_files(model_dir, family, family_def)
+        if not shards:
+            cand = Path(model_dir) / ling32_family.MODEL_FILE
+            if cand.is_file():
+                shards = [cand]
+        if not shards:
+            return None, [f"the Ling-3.2-Air .strata file is not in {model_dir}"]
+        native = shards[0]
+        tag = (pack_name or (ling32_family.TAG + model)).lower()
+        tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
+        if not (tokenizer / "vocab.json").is_file() and not (tokenizer / "tokenizer.json").is_file():
+            problems.append(f"the tokenizer {tokenizer} is missing")
+        if problems:
+            return None, problems
+        chunk = ling32_fit.chunk_for(vram_gb or None, backend=backend)
+        if ram_gb and vram_gb and backend in (None, "cuda"):         # NVIDIA: the plan decides the chunk like setup does (Windows, 8 GB class, tier C: 256)
+            import sys as _sys
+            try:
+                got = ling32_fit.plan(float(vram_gb), float(ram_gb), ctx=context, backend=backend, card_gib=float(vram_gb), pin_half=(_sys.platform == "win32") if pin_half is None else pin_half)
+                chunk = int(got["chunk"])
+            except Exception:                                    # noqa: BLE001 - no plan, the card class's chunk
+                pass
+        flags = ling32_family.ENGINE_FLAGS.get(backend or "cuda", ling32_family.ENGINE_FLAGS["cuda"]) if backend in ("hip", "metal", "sycl") else ling32_family.ENGINE_FLAGS["cuda"]       # the tuned set of the backend (Intel and Metal: none; HIP: --graph)
+        args = ["--model", str(native), "--ctx", str(context), "--chunk", str(chunk), *flags]
+        cfg = {"exe": f"component:{ling32_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+               "model_name": model_name, "arch": ling32_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
+               "drafting": "off", "thinking": ling32_family.DEFAULT_THINKING}
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
     feed = bool((family_def or {}).get("feed"))     # a model of the signed feed (Qwen4 day): the Unsloth layout, its own shape's engine when it has one
     if family not in FAMILIES and not feed:
         # no full stop: the caller joins the problems with "; " and ends the sentence (a "gyro.." came out of the old text, round 8, N11)
@@ -255,7 +291,6 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         return None, problems
     if feed:
         # a model of another shape than the shipped profile's (48 x 512) gets a neutral profile in its pack folder, as setup.py does for it (the owner's line)
-        import sys
         tools = str(Path(src) / "tools")
         if tools not in sys.path:
             sys.path.insert(0, tools)
@@ -273,8 +308,21 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         args += ["--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2", "--suffix-draft", "0",
                  "--max-context", str(context), "--mmap-experts"]
     else:
-        args += ["--expert-profile", str(profile), "--expert-cache", "auto", "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5"]
-        if mtp.exists() and not feed:                    # the Flash-Next draft layer is not a feed model's own (a feed entry carries no MTP head yet)
+        win_sycl = backend == "sycl" and str(platform or sys.platform).startswith("win")
+        if win_sycl:
+            # Windows Intel (QFN-B70's tested flags, literally): --prefill 4096 (auto was not tested on the B70), --spec 2 written here (the sysfs rule of strata_control/intel_spec.py cannot fire on
+            # Windows), no --spec-min-p (no draft head to filter, no data), no --mtp, the Coder pack its own profile and every other pack the SYCL one (the shared expert-profile.bin was not used)
+            prof = profile if family_def.get("profile") else Path(src) / "data" / "expert-profile-sycl.bin"
+            if not prof.exists():
+                return None, [f"the expert profile {prof} is missing"]
+            from strata_control import intel_app
+            args += ["--expert-profile", str(prof), "--expert-cache", "auto", "--prefill", "4096", "--spec", "2"]
+            from strata_control import drafting as _drafting
+            if not intel_app.QWEN_SYCL_WINDOWS_PACKS.get(str(model), True) and (_drafting.INTEL_PLAIN_BY_DEFAULT or _drafting.normalize(drafting) == "off"):
+                args += ["--suffix-draft", "0"]       # IQ2_XS / IQ3_S: plain decode (a 2-token window with the suffix drafter off; the engine needs T >= 2 for a native pack), when it is the default or Off was chosen
+        else:
+            args += ["--expert-profile", str(profile), "--expert-cache", "auto", "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5"]
+        if mtp.exists() and not feed and not win_sycl:                    # the Flash-Next draft layer is not a feed model's own (a feed entry carries no MTP head yet)
             args += ["--mtp", str(mtp)]
         args += ["--max-context", str(context), "--kv", kv or ("int8" if context > 8192 else "fp16")]
         if backend == "sycl":

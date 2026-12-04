@@ -220,10 +220,6 @@ struct QsaState {
     bool kv_q4 = false;
     uint8_t* k_q4 = nullptr;
     uint8_t* v_q4 = nullptr;
-    /// TURBO3 KV with Walsh-Hadamard rotation (qsa_set_kv_turbo3, kv_t3.hpp): 100 B per cell and head
-    bool kv_t3 = false;
-    uint8_t* k_t3 = nullptr;
-    uint8_t* v_t3 = nullptr;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
@@ -330,13 +326,9 @@ bool qsa_kv_q4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// TURBO3 (`--kv turbo3`): K and V as rotated 3-bit Lloyd-Max blocks (kv_t3.hpp) - 400 B per cell.
-void qsa_set_kv_turbo3(bool enabled);
-bool qsa_kv_turbo3();
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
 inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
-    if (st.kv_t3) return strata::kernels::kKvTurbo3;       // TURBO3: its own two runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,

@@ -300,6 +300,13 @@ When the RAM cannot hold them beside the system (the experts plus about 10 GB), 
   the RAM copy. Same tokens, fewer host copies, about 1.4 GiB more page-locked RAM. See
   [EXCHANGE_ROTATION.md](EXCHANGE_ROTATION.md).
 
+### Inkling CUDA expert staging
+
+For a native Inkling pack with pageable RAM experts and no SSD-tier experts, set
+`STRATA_INK_DYNAMIC_PINNED_MIB=N` to give frequently streamed experts up to 1024 MiB of extra page-locked host memory.
+A more frequently requested expert can replace an idle cache slot of the same size. Cached weights bypass the host
+staging copy. The cache is off by default and the normal staging path remains available if allocation fails.
+
 ### Linux file tier
 
 When experts are read from GGUF files in place, Linux runs three things by default. Off switches are in brackets.
@@ -1229,6 +1236,9 @@ Windows by default, which is a little faster). Use it when sharing the machine m
 
 ### Route tail skip (`STRATA_ROUTE_TAIL_SKIP`): off by default since 0.2.17
 
+(Inkling-2-Mini has its own, separate opt-in tail skip, `strata launch --turbo` and `--turbo-max`, also off by default: see
+[INKLING_TURBO.md](INKLING_TURBO.md).)
+
 A missed expert (one that is not on the card) that every token of a verify window routes at rank 7 or lower is neither copied nor
 computed: its weight is dropped. It applies on CUDA and on HIP gfx1200/gfx1201, with one GPU or a layer split. It does not apply
 when every expert is in VRAM, with `--batch` slots, with a peer tier or helper GPU, on other HIP and SYCL, or when 90% or more of
@@ -1342,11 +1352,12 @@ streamed for a 2K prompt and 4% fewer at 32K (8,192-token chunks); a 1,790-token
 conversation took 18% less time and fresh 2K, 4K and 32K reads ran 20%, 8% and 5% faster (4 pairs), with byte-identical
 replies in a deterministic lane at 1K to 32K.
 
-### RTX 20 (Turing, sm_75) kernels (opt-in)
+### RTX 20 (Turing, sm_75) kernels (on by default since 0.2.23)
 
 Kernels by rafatxf (#2069-#2072, #2093, #2220-#2222), imanu86 (#2081) and xrip (#1821) for compute capability 7.5 are bitwise
-equal to the ones they replace. Nobody on the team has an sm_75 card to confirm them, so they are off until asked for.
-`STRATA_SM75_PERF=1` turns on every bitwise Turing kernel on a 7.5 card (no other card is affected). Each has its own variable
+equal to the ones they replace. Until 0.2.22 nobody on the team had an sm_75 card to confirm them, so they were off until asked for;
+0.2.23 turns them on after a check on a real RTX 2080 Ti (identical ids, no speed change measured on that pack; #7041 reports +5% to +21%
+cold prefill from 32K to 207K tokens). `STRATA_SM75_PERF=0` turns the whole series off again; unset or `=1` it is on for a 7.5 card (no other card is affected). Each has its own variable
 that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP75` / `STRATA_GR_DOWN_TG`, `STRATA_SCORES_HALVE`,
 `STRATA_TOPK_SPLIT`, `STRATA_TOPK_SAMPLE`, `STRATA_ATTN_V3`, `STRATA_Q2_WARP`, `STRATA_FUSE_WAIT=2`, `STRATA_QIL`,
 `STRATA_TC_SM75`, `STRATA_PA_V1_PREFETCH`, `STRATA_SCORES_THREAD` (a thread-per-head block scorer; `=1` works on any CUDA card).
@@ -1790,6 +1801,10 @@ mean KL from the stock model 0.063 nats (max 4.1), perplexity +15% on code, +2.3
   the original 2,682 in 46 s. Speed: 4K IQ2_XS 465 prompt / 78.7 output tokens/s against 467 / 78.3 for the original.
 - UD-Q4_K_XL on a 64 GB PC with a 12 GB RTX 5070: 7-8.5 tok/s, picks the same tokens as llama.cpp on the same file at 97.5-99% of the
   positions of short greedy answers and 90-91% after a 16K prompt ([UNSLOTH_Q4.md](UNSLOTH_Q4.md#quality-against-llamacpp-on-the-same-file)).
+
+## Inkling-2-Mini conversation cache on disk (CUDA, opt-in)
+
+`strata-inkling --serve --conversation-cache-dir DIR [--conversation-cache-gb N]` (default cap 8 GB) writes a conversation to a file in `DIR` when it would otherwise be lost and when the engine stops, and the first request that continues it reads it back, also after a restart or an app update: the first turn of an old chat reads only its new text. A file holds the conversation's prompt-end checkpoint and the global K/V of its tokens (about 20 KB per token at the default FP8 K/V, 350 MB at 16K tokens, 613 MB at 32K), bound to the engine version, the model file, the K/V type and layout. A file of another model, engine build or K/V layout, a damaged or cut file is ignored and removed; the folder is capped: room is made before a file is written (so a conversation of about 2.4 GB at 128K tokens never needs the folder to hold the old files and the new one at once), only the newest file of a chat stays (a longer turn of the same chat removes the earlier files at once, and a conversation already covered by such a file is not written again), then the least recently used files go; a conversation larger than the cap is not written, and when the engine stops it writes at most one cap's worth. With `--slot-cache-mib` the conversation first goes to the RAM park cache and to a file only when that cache drops it, when it does not fit there, or when the engine stops, so a title or summary request costs no file write; without a RAM park cache it is written when another request overwrites its slot. A chat with pictures is restored only for the same pictures (a SHA-256 of their pixels). With a layer split or the elastic 1M tiers no file is written or read (one log line says so). A hard kill of the engine writes nothing new; the files written earlier stay. Measured on an RTX A6000 (SQ-20 v2): the first token of turn 2 after a restart 0.34 / 0.48 / 0.78 s at 8K / 16K / 32K tokens, against 3.4 / 7.2 / 15.8 s when the engine reads the prompt again. Other backends (HIP, Metal, SYCL) do not export a conversation yet. Strata starts the CUDA engine with it by default: the folder is `conversations/<model file name>` under Strata's state folder (`%LOCALAPPDATA%\Strata` on Windows, `$XDG_STATE_HOME/strata` or `~/.local/state/strata` elsewhere), one folder per model, the cap 8 GB. Set `"conversation_cache_gb": 0` in the run config (or in the Settings view) to turn it off, another number to change the cap; `--conversation-cache-dir` among your own engine arguments wins. The folder holds conversations: delete it to free the space.
 
 ## Conversation cache copies on a slow host link (CUDA, opt-in)
 
