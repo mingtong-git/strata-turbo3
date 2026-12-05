@@ -244,13 +244,18 @@ class World:
                 pass
             if m.os == "macos":
                 st.enter_context(mock.patch.object(sys, "platform", "darwin"))
-            # Two rules read the system they run on and are the simulated machine's, not the test host's: childenv's glibc arena cap (P11, Linux only) and the launch
-            # catalog's "no pictures on an Intel Arc on Linux" (T14). Their `sys` answers the machine's platform; everything else is the real sys.
-            from strata_control import childenv
+            # Rules that read the system they run on and are the simulated machine's, not the test host's: childenv's glibc arena cap (P11, Linux only), the launch
+            # catalog's "no pictures on an Intel Arc on Linux" (T14), the launch runner's Intel gate (its WINDOWS constant, from os.name, and its sys.platform) and
+            # intel_app's route default. Their `sys` answers the machine's platform; everything else is the real sys.
+            from strata_control import childenv, intel_app
             from strata_cli.launch import catalog as launch_catalog
+            from strata_cli.launch import runner as launch_runner
             as_machine = _SysAs({"windows": "win32", "linux": "linux", "macos": "darwin"}[m.os])
             st.enter_context(mock.patch.object(childenv, "sys", as_machine))
             st.enter_context(mock.patch.object(launch_catalog, "sys", as_machine))
+            st.enter_context(mock.patch.object(launch_runner, "sys", as_machine))
+            st.enter_context(mock.patch.object(launch_runner, "WINDOWS", m.os == "windows"))
+            st.enter_context(mock.patch.object(intel_app, "sys", as_machine))
             yield self
         os.environ.clear()
         os.environ.update(saved_env)
