@@ -206,6 +206,8 @@ class Tokenizer:
         self.ranks: dict[tuple[str, str], int] = {}
         ids_get = self.ids.get
         for i, m in enumerate(merges):
+            if not m.strip():
+                continue            # a blank line is not a merge (an empty merges file, a trailing newline)
             parts = m.split(" ")
             if len(parts) != 2:
                 raise ValueError("merge %d is not a pair: %r" % (i, m))
