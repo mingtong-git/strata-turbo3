@@ -92,6 +92,47 @@ Re-verified on the 0.1.73 rebase (2026-12-04): 128K needle exact, prefill
 611 tok/s, Japanese sample clean (0 simplified characters), `--ple-io
 direct`, plus a fresh 1M start + needle check.
 
+## Loop add-on (Qwen4-35B-A3B)
+
+The tree also carries upstream's **Loop add-on** for Qwen4-35B-A3B — the
+feature Strata v0.2.26 shipped — integrated from the upstream commits
+themselves (the looped-core mechanics of PR #7673, the <think>-gated
+LoopCD-Hidden work by **Dave3991**, the cyclic multi-GPU layer-split work,
+and the `strata_dual_coda_loop_v1` file support). It is **off by default**:
+nothing changes unless `--loop-adapter` is passed.
+
+- The Loop is a **trained** recurrent adapter, not an untrained re-run:
+  `Qwen4-35B-A3B-Loop.safetensors` (147 MB, distributed with the upstream
+  model at `strata-engine/Qwen4-35B-A3B-Strata` on Hugging Face) re-runs
+  core layers 12..27 for a second pass with per-pass LoRA/mixer weights
+  and coda LoRAs on layers 28..39.
+- Enable (one-shot): `--loop-adapter Qwen4-35B-A3B-Loop.safetensors
+  --loop-passes 2` (2..3 for this file). When serving, `loop_passes`,
+  `loop_cd_omega` and `loop_cd_thinking` are per-request keys; with the
+  dual-coda file the engine defaults LoopCD-Hidden to omega 1.0 gated to
+  `<think>...</think>` spans. See `docs/LOOPED_ADAPTER.md`.
+- Composes with turbo3 unchanged (the adapter touches the recurrent core,
+  not the KV codec): the loop-off gates below re-passed bit-for-bit with
+  the adapter code in the tree (KV parity suites, 128K needle exact,
+  prefill 612 tok/s).
+
+Measured on the Tesla P100 (UD-Q4_K_XL, `--kv turbo3 --ple-io direct`,
+greedy, adapter loaded vs not, identical settings, `--spec 2` both arms):
+
+- Quality probe — 8 reasoning prompts (6 English with definite answers,
+  2 Japanese), 1,536-token cap: **8/8 correct with the loop off, 8/8 with
+  the loop on**. Reasoning traces were near-identical between arms. This
+  probe shows no harm on its (easy) set; it does not prove a gain.
+- Cost: decode **54.9 -> 35.3 tok/s mean (-36%)**, in line with upstream's
+  "~40% fewer words per second" note for the feature. VRAM peak unchanged
+  (~15.8 GiB both arms).
+- Japanese output stayed clean in both arms.
+
+Note the contrast with the untrained community loop patches for this
+model, whose own reported GPQA dropped sharply (81 -> 65): the official
+adapter is trained for the base model, and on this probe set no such
+regression appears.
+
 ## Usage
 
 The engine binary accepts the format directly:
@@ -132,6 +173,12 @@ Verified recipe (this is how the measured binaries were built):
   on), plus the turbo3 diff re-applied on top. The turbo3 diff applied
   with **zero conflicts** — upstream drift in the touched files between
   0.1.69 and 0.1.73 was small and in disjoint regions.
+- Loop add-on integration (2026-12-05): the 7 upstream Loop commits were
+  cherry-picked onto the 0.1.73 + turbo3 tree. Two conflicts, both in
+  `engine/src/core/verify.cpp` in the DFlash2 tap region (not the turbo3
+  KV code): the upstream tap condition lacked the `!tap_block_` guard our
+  PR #7774 lineage carries; resolved by keeping both, matching upstream
+  v0.2.26's own final form of those lines verbatim.
 
 ## Verification status
 
@@ -141,6 +188,10 @@ Verified recipe (this is how the measured binaries were built):
 - Quality evidence is a gold-logprob spot check plus needle retrieval at
   32K/128K (Flash-Next) and 32K/128K/1M (Qwen4), and Japanese sanity
   prompts — not a full benchmark suite.
+- Loop integration re-verified 2026-12-05: KV parity suites bitwise-pass,
+  Flash-Next serve-route spot gates re-run on the loop tree (idle VRAM
+  ~15.5 GiB at the 131,072 resident profile, needles HIT at 26K and 127K
+  prompt tokens), Qwen4 loop-off needle exact and the loop-on probe above.
 
 ## Known limits
 
@@ -161,6 +212,11 @@ Verified recipe (this is how the measured binaries were built):
 - Base engine: Strata by Niko1221 and the Strata contributors (MIT).
 - Qwen4-35B-A3B support: upstream PR #7774 by **saatvik-viniak** (and the
   sibling tap/profile work merged with it).
+- Loop add-on: the looped-core mechanics and dual-coda file support from
+  upstream Strata (Niko1221), the <think>-gated LoopCD-Hidden and
+  per-request loop controls by **Dave3991** (David Bauer), and the cyclic
+  multi-GPU layer-split work (**alesha-pro** / Alexey Fateev). The Loop
+  adapter file itself is upstream's, from the Strata model repo above.
 - The turbo3 codec — block layout (`block_turbo3_0`) and Lloyd–Max
   centroids — derives from the llama.cpp fork's turbo quantization types
   (`ggml-turbo-quant.c`, `block_turbo3_0` in `ggml-common.h`), itself a
